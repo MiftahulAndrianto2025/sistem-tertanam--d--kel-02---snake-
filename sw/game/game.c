@@ -1,6 +1,7 @@
 /*
  * game.c - SNAKE berwarna, tembus tembok (wrap-around)
  * Proyek Akhir Sistem Tertanam: RV32I di Basys 3
+ * Kelompok 2 - Kelas D
  *
  * Aturan kit yang dipatuhi:
  *  - hanya memakai fungsi di hal.h (jalan di laptop dan di FPGA)
@@ -13,7 +14,13 @@
  *   - HUD       : 4 baris sel teratas (y = 0..15 piksel)
  *   - Arena     : 40 kolom x 26 baris sel (y = 16..119 piksel)
  *
- * Kontrol : Panah / WASD = belok, P = jeda, Enter (atau btnC) = mulai / main lagi
+ * Alur layar: MENU UTAMA -> (CARA MAIN) / MAIN -> GAME OVER -> MAIN LAGI / MENU
+ *
+ * Kontrol:
+ *   Menu    : W/S atau panah atas/bawah = pilih, A/D atau panah kiri/kanan = ubah level,
+ *             Enter (atau btnC) = OK
+ *   Main    : Panah / WASD = belok, P = jeda
+ *   Game over: Enter = main lagi, Spasi = kembali ke menu utama
  */
 
 #include "hal.h"
@@ -27,7 +34,7 @@
 #define HUD_BG    0x49   /* abu-abu gelap */
 #define MENU_BG   0x01   /* biru sangat gelap */
 
-typedef enum { ST_MENU, ST_PLAY, ST_GAMEOVER } state_t;
+typedef enum { ST_MENU, ST_HELP, ST_PLAY, ST_GAMEOVER } state_t;
 
 typedef struct {
     state_t state;
@@ -37,10 +44,12 @@ typedef struct {
     int dx, dy;               /* arah gerak terakhir */
     int ndx, ndy;             /* arah berikutnya (dari input) */
     int tick, delay;          /* gerak ular tiap `delay` frame */
+    int base;                 /* delay awal sesuai tingkat kesulitan */
     int fx, fy;               /* posisi makanan (sel) */
     int paused;
     int colorcnt;             /* penunjuk warna badan berikutnya */
-    int blink;                /* status kedip teks menu */
+    int menu_sel;             /* 0 = mulai, 1 = level, 2 = cara main */
+    int diff;                 /* 0 = mudah, 1 = sedang, 2 = sulit */
 } game_t;
 
 /* ---------- data statis ---------- */
@@ -75,9 +84,15 @@ static void draw_arena(void)
             cell_bg(x, y);
 }
 
+/* teks rata tengah (skala 1) dan teks besar rata tengah */
 static void ctext(int y, const char *s, uint8_t c)
 {
     fb_text((160 - fb_text_width(s, 1)) >> 1, y, s, c);
+}
+
+static void cbig(int y, const char *s, uint8_t c, int scale)
+{
+    fb_text_big((160 - fb_text_width(s, scale)) >> 1, y, s, c, scale);
 }
 
 static int c99(int v) { return v > 99 ? 99 : v; }
@@ -154,50 +169,107 @@ static void place_food(game_t *g)
     }
 }
 
-/* ---------- layar ---------- */
-static void draw_menu(game_t *g)
+/* ---------- MENU UTAMA ---------- */
+
+/* daftar pilihan; hanya area ini yang digambar ulang saat kursor pindah */
+static void draw_menu_items(const game_t *g)
+{
+    static const char *lvl[3] = { "LEVEL: MUDAH", "LEVEL: SEDANG", "LEVEL: SULIT" };
+    const char *txt[3];
+    int i;
+
+    txt[0] = "MULAI MAIN";
+    txt[1] = lvl[g->diff];
+    txt[2] = "CARA MAIN";
+
+    fb_rect(0, 60, 160, 34, MENU_BG);
+    for (i = 0; i < 3; i++) {
+        int y = 62 + (i << 3) + (i << 2);           /* 62 + i*12 */
+        uint8_t c = (i == g->menu_sel) ? 0xFC : 0xFF;
+        if (i == g->menu_sel) {                      /* kursor segitiga kecil */
+            fb_rect(30, y, 2, 5, 0xFC);
+            fb_rect(32, y + 1, 2, 3, 0xFC);
+            fb_rect(34, y + 2, 1, 1, 0xFC);
+        }
+        fb_text(40, y, txt[i], c);
+    }
+}
+
+static void draw_menu(const game_t *g)
 {
     static const char letter[5][2] = { "S", "N", "A", "K", "E" };
     static const uint8_t lcol[5]   = { 0x1C, 0x1F, 0xE3, 0xF0, 0xFC };
     int i, k = 0;
 
     fb_clear(MENU_BG);
+
+    /* judul berwarna-warni */
     for (i = 0; i < 5; i++)
-        fb_text_big(40 + (i << 4), 14, letter[i], lcol[i], 4);
+        fb_text_big(40 + (i << 4), 4, letter[i], lcol[i], 4);
 
     /* hiasan: ular pelangi menuju apel */
     for (i = 0; i < 12; i++) {
-        fb_rect(16 + (i << 3), 46, 6, 6, palette[k]);
+        fb_rect(16 + (i << 3), 29, 6, 6, palette[k]);
         k++; if (k >= 6) k = 0;
     }
-    fb_rect(112, 46, 6, 6, 0xFC);
-    fb_rect(132, 46, 6, 6, 0xE0);
+    fb_rect(112, 29, 6, 6, 0xFC);
+    fb_rect(132, 29, 6, 6, 0xE0);
 
-    ctext(62, "PANAH / WASD = GERAK", 0xFF);
-    ctext(72, "TEMBUS TEMBOK = MUNCUL DI SISI LAIN", 0x1F);
-    ctext(82, "MAKAN APEL = ULAR TUMBUH", 0x1C);
-    ctext(92, "P = JEDA", 0xE3);
-    g->blink = 2;                          /* paksa gambar ulang teks kedip */
+    /* identitas kelompok */
+    cbig(38, "KELOMPOK 2", 0xFC, 2);
+    ctext(52, "KELAS D", 0x1F);
+
+    draw_menu_items(g);
+
+    ctext(98, "MIFTAHUL HAIDAR DANIS MELISA", 0xE3);
+    ctext(106, "W/S PILIH   ENTER OK", 0x1C);
+    ctext(113, "A/D UBAH LEVEL", 0x1C);
 }
 
+static void draw_help(void)
+{
+    fb_clear(MENU_BG);
+    cbig(6, "CARA MAIN", 0xFC, 2);
+    ctext(26, "PANAH / WASD = BELOK", 0xFF);
+    ctext(36, "MAKAN APEL = ULAR TUMBUH", 0xE0);
+    ctext(46, "TEMBUS TEMBOK: KELUAR KIRI", 0x1F);
+    ctext(54, "MUNCUL DI KANAN, ATAS-BAWAH", 0x1F);
+    ctext(62, "JUGA SAMA", 0x1F);
+    ctext(74, "TABRAK BADAN SENDIRI", 0xF0);
+    ctext(82, "= GAME OVER", 0xF0);
+    ctext(94, "P = JEDA", 0xE3);
+    ctext(102, "LEVEL NAIK TIAP 4 APEL", 0x1C);
+    ctext(113, "ENTER = KEMBALI", 0xFC);
+}
+
+static void go_menu(game_t *g)
+{
+    g->state = ST_MENU;
+    draw_menu(g);
+}
+
+/* ---------- layar GAME OVER ---------- */
 static void draw_gameover(const game_t *g)
 {
-    int w = fb_text_width("GAME OVER", 2);
-    fb_rect(28, 40, 104, 44, 0x00);
-    fb_frame(28, 40, 104, 44, 0xE0);
-    fb_text_big((160 - w) >> 1, 46, "GAME OVER", 0xE0, 2);
-    fb_text(36, 64, "SKOR", 0xFF);   fb_number(58, 64, g->score, 0xFC);
-    fb_text(86, 64, "REKOR", 0xFF);  fb_number(110, 64, g->hi, 0xE3);
-    ctext(74, "ENTER = MAIN LAGI", 0x1F);
+    fb_rect(24, 34, 112, 60, 0x00);
+    fb_frame(24, 34, 112, 60, 0xE0);
+    cbig(40, "GAME OVER", 0xE0, 2);
+    fb_text(36, 58, "SKOR", 0xFF);   fb_number(58, 58, g->score, 0xFC);
+    fb_text(86, 58, "REKOR", 0xFF);  fb_number(110, 58, g->hi, 0xE3);
+    ctext(68, "ENTER = MAIN LAGI", 0x1F);
+    ctext(76, "SPASI = MENU UTAMA", 0x1C);
+    ctext(86, "KELOMPOK 2 KELAS D", 0xFC);
 }
 
+/* ---------- mulai permainan ---------- */
 static void play_start(game_t *g)
 {
     int i;
     for (i = 0; i < MAXLEN; i++) grid[i] = 0;
 
+    g->base = 10 - (g->diff << 1);          /* mudah 10, sedang 8, sulit 6 frame/langkah */
     g->score = 0;  g->level = 0;  g->lvlc = 0;
-    g->delay = 10; g->tick = 0;   g->paused = 0;
+    g->delay = g->base; g->tick = 0;   g->paused = 0;
     g->dx = 1; g->dy = 0; g->ndx = 1; g->ndy = 0;
     g->colorcnt = 0;
 
@@ -279,7 +351,8 @@ static void snake_step(game_t *g)
             g->lvlc = 0;
             if (g->level < 7) {
                 g->level++;
-                g->delay = 10 - g->level;
+                g->delay = g->base - g->level;
+                if (g->delay < 2) g->delay = 2;
             }
         }
         if (g->len >= MAXLEN - 1) {         /* arena penuh = menang, anggap selesai */
@@ -295,31 +368,78 @@ static void snake_step(game_t *g)
 static void game_init(game_t *g)
 {
     g->hi = 0;
-    g->state = ST_MENU;
-    draw_menu(g);
+    g->diff = 0;
+    g->menu_sel = 0;
+    go_menu(g);
 }
 
 static void game_input(game_t *g)
 {
-    if (g->state == ST_MENU || g->state == ST_GAMEOVER) {
+    switch (g->state) {
+
+    case ST_MENU: {
+        int changed = 0;
+
+        if (key_pressed(KEY_UP) || key_pressed(KEY_W)) {
+            g->menu_sel = (g->menu_sel == 0) ? 2 : g->menu_sel - 1;
+            changed = 1;
+        } else if (key_pressed(KEY_DOWN) || key_pressed(KEY_S)) {
+            g->menu_sel = (g->menu_sel == 2) ? 0 : g->menu_sel + 1;
+            changed = 1;
+        }
+
+        if (g->menu_sel == 1) {             /* kiri/kanan mengubah level */
+            if ((key_pressed(KEY_LEFT) || key_pressed(KEY_A)) && g->diff > 0) {
+                g->diff--;  changed = 1;
+            } else if ((key_pressed(KEY_RIGHT) || key_pressed(KEY_D)) && g->diff < 2) {
+                g->diff++;  changed = 1;
+            }
+        }
+
+        if (key_pressed(KEY_ENTER)) {
+            if (g->menu_sel == 0) {
+                play_start(g);
+                return;
+            } else if (g->menu_sel == 1) {  /* Enter pada level = ganti berurutan */
+                g->diff++;
+                if (g->diff > 2) g->diff = 0;
+                changed = 1;
+            } else {
+                g->state = ST_HELP;
+                draw_help();
+                return;
+            }
+        }
+        if (changed) draw_menu_items(g);
+        break;
+    }
+
+    case ST_HELP:
+        if (key_pressed(KEY_ENTER) || key_pressed(KEY_SPACE)) go_menu(g);
+        break;
+
+    case ST_GAMEOVER:
         if (key_pressed(KEY_ENTER)) play_start(g);
-        return;
-    }
+        else if (key_pressed(KEY_SPACE)) go_menu(g);
+        break;
 
-    /* tidak boleh langsung berbalik arah 180 derajat */
-    if ((key_down(KEY_UP) || key_down(KEY_W)) && g->dy == 0) {
-        g->ndx = 0;  g->ndy = -1;
-    } else if ((key_down(KEY_DOWN) || key_down(KEY_S)) && g->dy == 0) {
-        g->ndx = 0;  g->ndy = 1;
-    } else if ((key_down(KEY_LEFT) || key_down(KEY_A)) && g->dx == 0) {
-        g->ndx = -1; g->ndy = 0;
-    } else if ((key_down(KEY_RIGHT) || key_down(KEY_D)) && g->dx == 0) {
-        g->ndx = 1;  g->ndy = 0;
-    }
+    case ST_PLAY:
+        /* tidak boleh langsung berbalik arah 180 derajat */
+        if ((key_down(KEY_UP) || key_down(KEY_W)) && g->dy == 0) {
+            g->ndx = 0;  g->ndy = -1;
+        } else if ((key_down(KEY_DOWN) || key_down(KEY_S)) && g->dy == 0) {
+            g->ndx = 0;  g->ndy = 1;
+        } else if ((key_down(KEY_LEFT) || key_down(KEY_A)) && g->dx == 0) {
+            g->ndx = -1; g->ndy = 0;
+        } else if ((key_down(KEY_RIGHT) || key_down(KEY_D)) && g->dx == 0) {
+            g->ndx = 1;  g->ndy = 0;
+        }
 
-    if (key_pressed(KEY_P)) {
-        g->paused = !g->paused;
-        hud_pause(g);
+        if (key_pressed(KEY_P)) {
+            g->paused = !g->paused;
+            hud_pause(g);
+        }
+        break;
     }
 }
 
@@ -333,18 +453,10 @@ static void game_update(game_t *g)
     }
 }
 
-static void game_draw(game_t *g)
+static void game_draw(const game_t *g)
 {
-    if (g->state == ST_PLAY) {
+    if (g->state == ST_PLAY)
         draw_food(g);                       /* apel berkedip, hanya 1 sel per frame */
-    } else if (g->state == ST_MENU) {
-        int b = (int)((frame_count() >> 5) & 1);
-        if (b != g->blink) {
-            g->blink = b;
-            fb_rect(0, 104, 160, 9, MENU_BG);
-            if (b) ctext(106, "TEKAN ENTER UNTUK MULAI", 0xFC);
-        }
-    }
 }
 
 int main(void)
